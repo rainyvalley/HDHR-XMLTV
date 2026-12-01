@@ -127,7 +127,14 @@ jobs:
           # mktemp -d is 0700; the entrypoint chowns it to uid 10001, so the
           # runner must still be able to traverse it afterwards
           chmod 0755 "$SMOKE"
-          docker run --rm --network host \
+          # Same hardening as docker-compose.yml (read-only root filesystem,
+          # all capabilities dropped except the chown/setuid/setgid trio, no
+          # new privileges): the documented deployment must actually run, not
+          # just pass `docker compose config`. A write outside /data, a missing
+          # capability or a broken root-to-app chown/su shows up here.
+          docker run --rm --network host --read-only \
+            --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID \
+            --security-opt no-new-privileges \
             -e RUN_ONCE=1 -e SERVE=0 \
             -e DEVICE_IP=192.0.2.50 \
             -e DEVICE_URL=http://127.0.0.1:8964 \
@@ -139,6 +146,63 @@ jobs:
           # published file must belong to the unprivileged app user, not root
           test "$(stat -c %u "$SMOKE/www/guide.xml")" = 10001
           echo "smoke test OK: $(wc -c < "$SMOKE/www/guide.xml") byte guide.xml published"
+
+      # Start the image with its default serving mode (SERVE=1, no RUN_ONCE),
+      # which the fetch-only smoke test above never exercises: httpd startup,
+      # the healthcheck and the serving loop. PRs only, and bounded with a trap.
+      - name: Smoke test serving image (PR only)
+        if: github.event_name == 'pull_request'
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          # Own mock on its own port so this step does not depend on state
+          # left by the previous step. Host networking keeps the URL on
+          # 127.0.0.1, the only plain-http host fetch-guide.sh allows.
+          python3 -I tests/mock_server.py 8965 0.0.0.0 &
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8965/discover.json >/dev/null 2>&1 && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8965/discover.json || {
+            echo "::error::mock server did not become ready"
+            exit 1
+          }
+          IMAGE="$(printf '%s\n' "$TAGS" | head -n1)"
+          SMOKE="$(mktemp -d)"
+          chmod 0755 "$SMOKE"
+          # Hardened exactly like the compose deployment (see the fetch-only
+          # smoke step above), so httpd and the healthcheck are also proven to
+          # work with a read-only root, dropped capabilities and
+          # no-new-privileges.
+          CID="$(docker run -d --network host --read-only \
+            --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID \
+            --security-opt no-new-privileges \
+            -e SERVE=1 -e PORT=8088 \
+            -e DEVICE_IP=192.0.2.50 \
+            -e DEVICE_URL=http://127.0.0.1:8965 \
+            -e API_BASE=http://127.0.0.1:8965 \
+            -v "$SMOKE":/data \
+            "$IMAGE")"
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true; rm -rf "$SMOKE"' EXIT
+
+          status=""
+          for _ in $(seq 1 60); do
+            # Serve first: the healthcheck needs guide.xml to exist.
+            if curl -fsS http://127.0.0.1:8088/guide.xml -o "$SMOKE/served.xml" 2>/dev/null \
+                && grep -q '<tv[ >]' "$SMOKE/served.xml"; then
+              status="$(docker inspect -f '{{.State.Health.Status}}' "$CID" 2>/dev/null || true)"
+              [ "$status" = "healthy" ] && break
+            fi
+            sleep 5
+          done
+          test -s "$SMOKE/served.xml" || { echo "::error::httpd did not serve guide.xml"; docker logs "$CID"; exit 1; }
+          grep -q '<tv[ >]' "$SMOKE/served.xml" || { echo "::error::served body is not XMLTV"; exit 1; }
+          test "$status" = "healthy" || {
+            echo "::error::container healthcheck status is '$status', want healthy"
+            docker logs "$CID"
+            exit 1
+          }
+          echo "serving smoke test OK: $(wc -c < "$SMOKE/served.xml") bytes served, healthy"
 
       # Sign the published Docker image digest — only on real publishes
       # (push to main / v* tags).

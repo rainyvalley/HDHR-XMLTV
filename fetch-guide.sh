@@ -36,11 +36,29 @@ fi
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
 
+# The size cap is applied below to the decoded file, so it must be a plain
+# positive number of bytes.
+case "$MAX_FILESIZE" in
+  ''|*[!0-9]*) echo "ERROR: MAX_FILESIZE must be a positive integer" >&2; exit 1 ;;
+esac
+[ "$MAX_FILESIZE" -gt 0 ] || { echo "ERROR: MAX_FILESIZE must be a positive integer" >&2; exit 1; }
+
 # DeviceAuth goes to API_BASE in the query string, so it must be https.
-# Plain http is allowed only for localhost (the test mock).
+# Plain http is allowed only for localhost (the test mock), with an optional
+# numeric port and path.
+# Userinfo is rejected outright: curl treats everything before '@' as
+# credentials, so "http://127.0.0.1:999@attacker.example" would otherwise look
+# like a localhost URL while the token is sent to attacker.example.
 case "$API_BASE" in
-  https://*|http://127.0.0.1|http://127.0.0.1[:/]*|http://localhost|http://localhost[:/]*) ;;
-  *) log "ERROR: API_BASE must start with https://"; exit 1 ;;
+  *@*) log "ERROR: API_BASE must not contain userinfo"; exit 1 ;;
+esac
+case "$API_BASE" in
+  https://?*) ;;
+  *)
+    if ! printf '%s' "$API_BASE" | grep -Eq '^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/.*)?$'; then
+      log "ERROR: API_BASE must start with https://"; exit 1
+    fi
+    ;;
 esac
 
 # Wait before the next try after a failed fetch: 15, 30, 60, 120, 240 min,
@@ -72,12 +90,24 @@ fetch() {
   log "tuner DeviceID=$id, got DeviceAuth (${#auth} chars)"
 
   tmp=$(mktemp "$TMP_DIR/guide.XXXXXX") || { log "ERROR: can't create temp file in $TMP_DIR"; return 1; }
+  # A stop/restart during the download must not leave a partial file behind
+  # (it is 0600 and would otherwise sit in .tmp for up to a day). Exit
+  # explicitly: after a trap runs, dash resumes the interrupted loop.
+  trap 'rm -f "$tmp"; exit 143' HUP INT TERM
   # --data-urlencode via -G: DeviceAuth can contain characters that need encoding.
   # Fed on stdin (name@-) so the token never appears in curl's argv, which
   # any user on the host can read via ps / /proc/<pid>/cmdline.
   printf '%s' "$auth" | curl -fsS --compressed --max-time 300 --max-filesize "$MAX_FILESIZE" -G "$API_BASE/api/xmltv" \
        --data-urlencode "DeviceAuth@-" -o "$tmp" \
     || { log "ERROR: XMLTV download failed"; rm -f "$tmp"; return 1; }
+  # --max-filesize bounds the transfer (compressed/Content-Length) bytes only;
+  # --compressed decodes gzip, so enforce the documented cap on what was
+  # actually written. Without this a small gzip body expands without limit.
+  sz=$(wc -c < "$tmp") || { log "ERROR: could not size the download, keeping old guide"; rm -f "$tmp"; return 1; }
+  if [ "$sz" -gt "$MAX_FILESIZE" ]; then
+    log "ERROR: XMLTV is $sz bytes, over MAX_FILESIZE=$MAX_FILESIZE, keeping old guide"
+    rm -f "$tmp"; return 1
+  fi
 
   # one pass over the file: sanity check so a bad response never replaces a
   # good guide, plus the channel/programme counts for the log
@@ -85,9 +115,22 @@ fetch() {
   has_end=0
   tail -c 200 "$tmp" | grep -q '</tv>' && has_end=1
   # Counts are tags, not lines, so a one-line (minified) file counts right.
-  read -r has_tv chans progs <<EOF
-$(awk '/<tv[ >]/{t=1}{c+=gsub(/<channel[ >]/,"&");p+=gsub(/<programme[ >]/,"&")}END{print t+0, c+0, p+0}' "$tmp")
-EOF
+  # tr puts each tag on its own line so awk streams instead of buffering one
+  # huge record; if this pass produces anything but three numbers the gate
+  # below fails closed rather than falling through to an "Illegal number".
+  counts=$(tr '<' '\n' < "$tmp" |
+    awk '/^tv[ >]/{t=1} /^channel[ >]/{c++} /^programme[ >]/{p++} END{print t+0, c+0, p+0}') || counts=""
+  # shellcheck disable=SC2086 # deliberate splitting into $1 $2 $3
+  set -- $counts
+  valid=0
+  if [ $# -eq 3 ]; then
+    case "$1$2$3" in *[!0-9]*) ;; *) valid=1 ;; esac
+  fi
+  if [ "$valid" = 0 ]; then
+    log "ERROR: could not inspect download, keeping old guide"
+    rm -f "$tmp"; return 1
+  fi
+  has_tv=$1; chans=$2; progs=$3
   if [ "$has_tv" -eq 0 ] || [ "$progs" -eq 0 ] || [ "$has_end" -eq 0 ]; then
     log "ERROR: response doesn't look like complete XMLTV, keeping old guide"
     # untrusted bytes: printable ASCII only, short
@@ -144,8 +187,11 @@ fi
 
 fails=0
 while true; do
-  # SiliconDust asks for randomized 20-28h between requests
-  s=$(awk 'BEGIN{srand(); print int(72000 + rand()*28800)}')
+  # SiliconDust asks for randomized 20-28h between requests. An empty or
+  # non-numeric delay would make nap return at once and spin (and check_httpd
+  # never run), so fall back to the shortest sane wait.
+  s=$(awk 'BEGIN{srand(); print int(72000 + rand()*28800)}') || s=72000
+  case "$s" in ''|*[!0-9]*) s=72000 ;; esac
   # skip the fetch on restart if the file is fresher than 20h, but
   # subtract its age so the gap stays in the 20-28h window. A future mtime
   # (clock skew, restored volume) counts as stale: otherwise its negative
@@ -154,6 +200,7 @@ while true; do
   [ -s "$OUT" ] && age=$(( $(date +%s) - $(stat -c %Y "$OUT") ))
   if [ "$age" -ge 0 ] && [ "$age" -lt 72000 ]; then
     s=$(( s - age ))
+    [ "$s" -ge 60 ] || s=60
     log "guide.xml is less than 20h old, next fetch in $s s"
   elif ! fetch; then
     fails=$((fails + 1)); r=$(retry_delay "$fails")
@@ -161,6 +208,9 @@ while true; do
   else
     fails=0
   fi
+  # Never sleep on a non-numeric or non-positive value.
+  case "$s" in ''|*[!0-9]*) s=72000 ;; esac
+  [ "$s" -ge 60 ] || s=60
   log "next fetch in $s s"
   nap "$s"
 done

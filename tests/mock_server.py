@@ -10,14 +10,20 @@ Routes (GET only):
   /ctrl/...               -> 200 with ANSI escapes / control bytes (not XMLTV)
   /trunc/...              -> 200 with XMLTV cut off before </tv>
   /mini/...               -> 200 with valid XMLTV on ONE line (5 channels, 7 programmes)
+  /gz/...                 -> 200, gzip-encoded valid XMLTV, Content-Encoding: gzip
+  /gztrunc/...            -> 200, gzip header only (cut-off stream; decode must fail)
+  /bomb/...               -> 200, gzip-encoded XMLTV that decodes to ~512 KiB
+  /slow/...               -> 200, valid XMLTV sent after a 5 s delay (interrupt test)
   /evilid/...             -> only for /discover.json: DeviceID holds a newline and ANSI escape
 
 Usage: python3 tests/mock_server.py [port] [host]   (defaults 8964, 127.0.0.1)
 """
 
+import gzip
 import json
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 # The token has characters that must be URL-encoded (+ / =).
@@ -48,15 +54,27 @@ MINI = (
     + "</tv>\n"
 )
 
+# Complete XMLTV whose decoded size is far over any small MAX_FILESIZE, but
+# whose gzip form is tiny: only a decoded-size check can reject it.
+BOMB = (
+    b"<tv>\n<programme start=\"1\" stop=\"2\" channel=\"0\"><title>"
+    + b"x" * (512 * 1024)
+    + b"</title></programme>\n</tv>\n"
+)
+
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        url = urlsplit(self.path)
         bad_xml = self.path.startswith("/bad")
         error = self.path.startswith("/err")
         ctrl = self.path.startswith("/ctrl")
         trunc = self.path.startswith("/trunc")
         mini = self.path.startswith("/mini")
-        url = urlsplit(self.path)
+        gz = url.path.startswith("/gz")
+        gztrunc = url.path.startswith("/gztrunc")
+        bomb = url.path.startswith("/bomb")
+        slow = url.path.startswith("/slow")
         if url.path == "/api/xmltv" and parse_qs(url.query).get("DeviceAuth") != [
             DEVICE_AUTH
         ]:
@@ -74,6 +92,18 @@ class Handler(BaseHTTPRequestHandler):
         elif mini:
             body = MINI.encode()
             self.send_response(200)
+        elif gztrunc:
+            body = gzip.compress(XMLTV.encode())[:20]
+            self.send_response(200)
+        elif gz:
+            body = XMLTV.encode()
+            self.send_response(200)
+        elif bomb:
+            body = BOMB
+            self.send_response(200)
+        elif slow:
+            body = XMLTV.encode()
+            self.send_response(200)
         elif bad_xml:
             body = b"<html><body>garbage, not xmltv</body></html>\n"
             self.send_response(200)
@@ -90,10 +120,19 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_response(404)
             body = b"not found\n"
+        if (gz and not gztrunc) or bomb:
+            body = gzip.compress(body)
+        if gz or gztrunc or bomb:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", "application/xml")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if slow:
+            time.sleep(5)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def log_message(self, fmt, *args):
         pass
@@ -102,7 +141,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8964
     host = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"
-    server = HTTPServer((host, port), Handler)
+    server = ThreadingHTTPServer((host, port), Handler)
     sys.stderr.write(f"mock server ready on {host}:{port}\n")
     sys.stderr.flush()
     server.serve_forever()
