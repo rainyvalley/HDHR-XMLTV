@@ -55,5 +55,30 @@ out=$(PATH="$D/bin:$PATH" DEVICE_URL=http://192.0.2.50 DATA_DIR="$D/data" sh "$R
 printf '%s' "$out" | grep -q 'no app user' || fail "missing app user not reported: $out"
 rm -rf "$D"
 
+# A chown failure must name the directory and the host-side fixes. The usual
+# cause is a missing CAP_DAC_OVERRIDE (a ./data owned by another uid that is
+# not world-readable), so the message must not leave the operator guessing.
+D=$(mktemp -d); mkdir "$D/bin" "$D/data"
+cat > "$D/bin/id" <<'EOF'
+#!/bin/sh
+case "$*" in
+  "-u") echo 0 ;;
+  "-u app") echo 4242 ;;
+  "-g app") echo 4343 ;;
+  *) exit 1 ;;
+esac
+EOF
+cat > "$D/bin/chown" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod +x "$D/bin/id" "$D/bin/chown"
+out=$(PATH="$D/bin:$PATH" DEVICE_URL=http://192.0.2.50 DATA_DIR="$D/data" sh "$ROOT/entrypoint.sh" 2>&1) \
+  && fail "entrypoint succeeded although chown failed"
+printf '%s' "$out" | grep -q "can't chown $D/data" || fail "chown failure not reported: $out"
+printf '%s' "$out" | grep -q 'CAP_DAC_OVERRIDE' || fail "chown failure does not name the capability: $out"
+printf '%s' "$out" | grep -q 'chmod o+rx' || fail "chown failure has no host-side fix: $out"
+rm -rf "$D"
+
 [ $rc -eq 0 ] && echo "entrypoint-appuid OK"
 exit $rc

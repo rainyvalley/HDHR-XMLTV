@@ -14,12 +14,16 @@ EXPOSE 8088
 # override with `docker run -e PORT=...` reaches both it and the script.
 ENV PORT=8088
 # Healthy when httpd answers with the published guide. Not healthy until the
-# first fetch has worked. With SERVE=0 there is no server to ask.
-# --spider checks the URL exists without downloading the guide (up to 256 MiB)
-# on every check; busybox wget stops reading the body after the first chunk.
-# Exec form with an explicit shell: the check reads ${SERVE} and ${PORT}.
+# first fetch has worked. With SERVE off there is no server to ask; SERVE is
+# normalized exactly like fetch-guide.sh does (0/false/no/off/n = off), and the
+# check then requires the published guide instead of passing unconditionally.
+# curl --head asks for the headers only, never the up-to-256 MiB guide, and
+# --noproxy keeps the loopback probe out of any HTTP proxy inherited from the
+# host (a proxy would otherwise make a correctly serving container unhealthy).
+# Exec form with an explicit shell: the check reads ${SERVE}, ${PORT} and
+# ${DATA_DIR}.
 HEALTHCHECK --interval=60s --timeout=5s --start-period=120s --retries=3 \
-  CMD ["/bin/sh", "-c", "[ \"${SERVE:-1}\" = \"0\" ] || wget -q --spider \"http://127.0.0.1:${PORT}/guide.xml\""]
+  CMD ["/bin/sh", "-c", "case \"$(printf '%s' \"${SERVE:-1}\" | tr '[:upper:]' '[:lower:]')\" in 0|false|no|off|n) test -s \"${DATA_DIR:-/data}/www/guide.xml\"; exit $? ;; esac; curl -fsS --noproxy '*' --head -o /dev/null \"http://127.0.0.1:${PORT}/guide.xml\""]
 # Starts as root only to chown /data and then drops to the app user (busybox
 # su); the ids come from the image, see entrypoint.sh.
 ENTRYPOINT ["/entrypoint.sh"]

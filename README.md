@@ -49,34 +49,36 @@ The container also reports **healthy** in `docker ps` once the guide is being se
 
 ## Settings
 
-Set these as environment variables. `docker-compose.yml` passes only `DEVICE_IP` and `TZ` from `.env` to the container; to change any other one, add it to the `environment:` block too (and `PORT` to `ports:` as well).
+Set these as environment variables. `docker-compose.yml` passes only `DEVICE_IP` and `TZ` from `.env` to the container; to change any other one, add it to the `environment:` block too (and `PORT` to `ports:` as well). `DATA_DIR` must also stay on a writable mounted volume: if you move it, add a matching `volumes:` entry (the root filesystem is read-only, so the directory cannot be created inside the container).
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `DEVICE_IP` | none (**required**) | Tuner address, e.g. `192.0.2.50` |
 | `DEVICE_URL` | `http://$DEVICE_IP` | Full tuner URL. A plain `docker run` accepts it instead of `DEVICE_IP`; `docker-compose.yml` requires `DEVICE_IP` |
 | `PORT` | `8088` | Port inside the container |
-| `SERVE` | `1` | `0` = do not start the web server |
-| `RUN_ONCE` | `0` | `1` = fetch once and exit |
+| `SERVE` | `1` | `0`/`false`/`no`/`off` = do not start the web server (`1`/`true`/`yes`/`on` = serve) |
+| `RUN_ONCE` | `0` | `1`/`true`/`yes`/`on` = fetch once and exit (`0`/`false`/`no`/`off` = keep running) |
 | `API_BASE` | `https://api.hdhomerun.com` | SiliconDust API address (https only) |
-| `DATA_DIR` | `/data` | State directory. The guide is `www/guide.xml` |
+| `DATA_DIR` | `/data` | State directory; must be a writable directory on a mounted volume. The guide is `www/guide.xml` |
 | `MAX_FILESIZE` | `268435456` | Largest download in bytes (256 MiB). A bigger one is rejected and the old guide kept |
 | `TZ` | `America/Los_Angeles` | Timezone for log lines. Can be set in `.env` |
 
-If you change `PORT`, also change the published port in `docker-compose.yml` (`8088:8088`). An IPv6 `DEVICE_IP` needs brackets in `DEVICE_URL`.
+If you change `PORT`, also change the published port in `docker-compose.yml` (`8088:8088`). If you change `DATA_DIR`, mount the new path too, for example `DATA_DIR: /data2` in `environment:` together with `- /srv/guide:/data2` in `volumes:`. An IPv6 `DEVICE_IP` needs brackets in `DEVICE_URL`.
 
 One-off test fetch without starting the server:
 
     docker compose run --rm -e RUN_ONCE=1 hdhr-xmltv
 
+The service uses `restart: unless-stopped`, so the long-running container comes back after a crash or host reboot. Use `docker compose run --rm -e RUN_ONCE=1` for a one-off fetch, as above: `compose run` does not apply the service restart policy. Do not put `RUN_ONCE: 1` in the service's `environment:` block; the container would be restarted after every successful exit.
+
 ## Security settings
 
-The compose file runs the container with a read-only root filesystem (only `./data` is writable), all capabilities dropped except `CHOWN`, `SETUID` and `SETGID`, `no-new-privileges`, and a small init process so `docker stop` is immediate. The app runs as uid/gid 10001. The guide is mode 0644. Port 8088 is open on every host interface and has no login. The guide is public TV listings.
+The compose file runs the container with a read-only root filesystem (only `./data` is writable), all capabilities dropped except `CHOWN`, `SETUID`, `SETGID`, `DAC_OVERRIDE` and `KILL` (so the init process can chown a pre-existing `./data` it cannot read and pass `docker stop` on to the unprivileged fetcher; the capabilities are dropped again when it switches to the app user), `no-new-privileges`, and a small init process so `docker stop` is immediate. The app runs as uid/gid 10001. The guide is mode 0644. Port 8088 is open on every host interface and has no login. The guide is public TV listings. The container caps its process count and memory (`pids_limit`, `mem_limit`): busybox httpd has no connection timeout, so this keeps a flood of stalled connections from exhausting the host.
 
 ## Upgrading / permissions
 
-- The guide is `./data/www/guide.xml`. A `guide.xml` in `./data` is moved there on start.
-- When the container starts as root it changes ownership of `./data` to uid/gid 10001. To skip that, run it as a user that already owns the directory (`user: "1000:1000"` in compose); it then does no chown and no privilege drop.
+- The guide is `./data/www/guide.xml`. A `guide.xml` in `./data` is moved there on start only when no guide has been published yet; an existing `./data/www/guide.xml` is never overwritten, and a skipped legacy file is logged.
+- When the container starts as root it changes ownership of `./data` to uid/gid 10001. Compose grants `CAP_DAC_OVERRIDE` so this also works when `./data` already exists, is owned by another uid and is not world-readable (for example mode 0750). To skip the chown entirely, run it as a user that already owns the directory (`user: "1000:1000"` in compose); it then does no chown and no privilege drop.
 
 ## License
 

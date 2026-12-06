@@ -2,17 +2,39 @@ services:
   hdhr-xmltv:
     build: .
     container_name: hdhr-xmltv
+    # Keep the long-running service alive after an unrelated crash (OOM kill,
+    # engine restart) for its whole lifetime; a bounded on-failure budget would
+    # stop the service for good after that many crashes, however far apart they
+    # are. One-off fetches must use `docker compose run --rm -e RUN_ONCE=1`,
+    # which does not inherit this policy. Do not put RUN_ONCE=1 in the service
+    # environment: a clean exit would be restarted forever.
     restart: unless-stopped
     init: true
     read_only: true
     cap_drop:
       - ALL
-    cap_add:          # only what entrypoint.sh needs to chown /data and drop to uid 10001
+    cap_add:
+      # CHOWN/SETUID/SETGID: entrypoint.sh chowns /data and drops to uid 10001.
+      # DAC_OVERRIDE: the root entrypoint can chown an existing ./data it cannot
+      # read (e.g. owned by a host uid with mode 0750); it is dropped again when
+      # su switches to uid 10001.
+      # KILL: the init process (init: true) runs as root and must be able to
+      # forward docker stop's SIGTERM to the unprivileged fetcher.
       - CHOWN
       - SETUID
       - SETGID
+      - DAC_OVERRIDE
+      - KILL
     security_opt:
       - no-new-privileges:true
+    # busybox httpd has no read/idle timeout and forks one child per accepted
+    # connection, so a peer that opens connections and sends a partial request
+    # (or none) can hold them until it disconnects. Cap the container's process
+    # count and memory so such a flood exhausts the container budget, not the
+    # host's pid table or memory. mem_limit leaves room for serving a guide up
+    # to the 256 MiB default MAX_FILESIZE.
+    pids_limit: 256
+    mem_limit: 512m
     environment:
       DEVICE_IP: ${DEVICE_IP:?set DEVICE_IP to your HDHomeRun's address}
       TZ: ${TZ:-America/Los_Angeles}

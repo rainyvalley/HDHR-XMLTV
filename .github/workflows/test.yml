@@ -147,7 +147,7 @@ jobs:
       - name: Restart path (future mtime refetches, fresh guide is kept)
         run: sh tests/refetch-age.sh
 
-      - name: Layout, size cap, log sanitising, legacy migration
+      - name: Layout, size cap, log sanitising, legacy migration, config safety, healthcheck
         run: sh tests/layout.sh
 
       - name: XMLTV completeness, counts, DeviceID log safety, https-only, retry delay

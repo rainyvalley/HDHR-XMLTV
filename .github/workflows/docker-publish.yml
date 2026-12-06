@@ -17,6 +17,8 @@ on:
     branches: [ "main" ]
 
 # Cancel superseded PR builds only; main, tag and schedule runs never cancel.
+# Tag runs publish only their own immutable vX.Y.Z tag (see the metadata step),
+# so per-ref groups cannot race each other on a shared registry tag.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -59,6 +61,13 @@ jobs:
       # https://github.com/docker/setup-buildx-action
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # Pin the BuildKit image the same way the base image is pinned: the
+          # action's default (moby/buildkit:buildx-stable-1) is a rolling tag,
+          # and this daemon runs every RUN step with the build context and the
+          # job's write/id-token credentials. Bump the version and digest
+          # together, deliberately.
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 
       # Login against a Docker registry only where the image is actually pushed
       # (push to main / v* tags)
@@ -78,6 +87,11 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # A tag build publishes only its own immutable vX.Y.Z tag. `latest`
+          # is written by pushes to main (already serialized per ref); if tag
+          # runs wrote it too, concurrent tags or a rerun of an older tag would
+          # race and could move :latest backwards.
+          flavor: latest=${{ github.ref_type != 'tag' }}
 
       # Build and push Docker image with Buildx. Push only on push-to-main and
       # v* tags; PRs build locally (loaded for the smoke test below), the daily
@@ -128,12 +142,13 @@ jobs:
           # runner must still be able to traverse it afterwards
           chmod 0755 "$SMOKE"
           # Same hardening as docker-compose.yml (read-only root filesystem,
-          # all capabilities dropped except the chown/setuid/setgid trio, no
-          # new privileges): the documented deployment must actually run, not
-          # just pass `docker compose config`. A write outside /data, a missing
-          # capability or a broken root-to-app chown/su shows up here.
+          # all capabilities dropped except the chown/setuid/setgid trio plus
+          # KILL for signal forwarding, no new privileges): the documented
+          # deployment must actually run, not just pass `docker compose
+          # config`. A write outside /data, a missing capability or a broken
+          # root-to-app chown/su shows up here.
           docker run --rm --network host --read-only \
-            --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID \
+            --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE --cap-add KILL \
             --security-opt no-new-privileges \
             -e RUN_ONCE=1 -e SERVE=0 \
             -e DEVICE_IP=192.0.2.50 \
@@ -170,12 +185,16 @@ jobs:
           IMAGE="$(printf '%s\n' "$TAGS" | head -n1)"
           SMOKE="$(mktemp -d)"
           chmod 0755 "$SMOKE"
+          # The entrypoint chowns the bind mount to uid 10001, so the runner
+          # (uid 1001) cannot write into it afterwards; keep the fetched copy
+          # in a runner-owned file outside the mount.
+          SERVED="$(mktemp)"
           # Hardened exactly like the compose deployment (see the fetch-only
           # smoke step above), so httpd and the healthcheck are also proven to
           # work with a read-only root, dropped capabilities and
           # no-new-privileges.
           CID="$(docker run -d --network host --read-only \
-            --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID \
+            --cap-drop ALL --cap-add CHOWN --cap-add SETUID --cap-add SETGID --cap-add DAC_OVERRIDE --cap-add KILL \
             --security-opt no-new-privileges \
             -e SERVE=1 -e PORT=8088 \
             -e DEVICE_IP=192.0.2.50 \
@@ -183,26 +202,26 @@ jobs:
             -e API_BASE=http://127.0.0.1:8965 \
             -v "$SMOKE":/data \
             "$IMAGE")"
-          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true; rm -rf "$SMOKE"' EXIT
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true; rm -f "$SERVED"; rm -rf "$SMOKE" || true' EXIT
 
           status=""
           for _ in $(seq 1 60); do
             # Serve first: the healthcheck needs guide.xml to exist.
-            if curl -fsS http://127.0.0.1:8088/guide.xml -o "$SMOKE/served.xml" 2>/dev/null \
-                && grep -q '<tv[ >]' "$SMOKE/served.xml"; then
+            if curl -fsS http://127.0.0.1:8088/guide.xml -o "$SERVED" 2>/dev/null \
+                && grep -q '<tv[ >]' "$SERVED"; then
               status="$(docker inspect -f '{{.State.Health.Status}}' "$CID" 2>/dev/null || true)"
               [ "$status" = "healthy" ] && break
             fi
             sleep 5
           done
-          test -s "$SMOKE/served.xml" || { echo "::error::httpd did not serve guide.xml"; docker logs "$CID"; exit 1; }
-          grep -q '<tv[ >]' "$SMOKE/served.xml" || { echo "::error::served body is not XMLTV"; exit 1; }
+          test -s "$SERVED" || { echo "::error::httpd did not serve guide.xml"; docker logs "$CID"; exit 1; }
+          grep -q '<tv[ >]' "$SERVED" || { echo "::error::served body is not XMLTV"; exit 1; }
           test "$status" = "healthy" || {
             echo "::error::container healthcheck status is '$status', want healthy"
             docker logs "$CID"
             exit 1
           }
-          echo "serving smoke test OK: $(wc -c < "$SMOKE/served.xml") bytes served, healthy"
+          echo "serving smoke test OK: $(wc -c < "$SERVED") bytes served, healthy"
 
       # Sign the published Docker image digest — only on real publishes
       # (push to main / v* tags).

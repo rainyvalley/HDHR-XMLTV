@@ -19,7 +19,14 @@ if [ "$(id -u)" = "0" ]; then
   APP_UID=$(id -u app) || { echo "ERROR: no app user in this image" >&2; exit 1; }
   APP_GID=$(id -g app) || { echo "ERROR: no app group in this image" >&2; exit 1; }
   mkdir -p "$DATA_DIR" || exit 1
-  chown -R "$APP_UID:$APP_GID" "$DATA_DIR" || { echo "ERROR: can't chown $DATA_DIR" >&2; exit 1; }
+  chown -R "$APP_UID:$APP_GID" "$DATA_DIR" || {
+    echo "ERROR: can't chown $DATA_DIR" >&2
+    echo "The init process needs CAP_DAC_OVERRIDE (docker-compose.yml grants it)" >&2
+    echo "to chown a directory it cannot read. Alternatively, on the host run:" >&2
+    echo "  chown -R $APP_UID:$APP_GID <data dir> && chmod o+rx <data dir>" >&2
+    echo "or run the container as the directory's owner with user: \"<uid>:<gid>\"." >&2
+    exit 1
+  }
   # busybox su (no setpriv uid switch / su-exec in the image); the app user has
   # a nologin shell, so name a shell explicitly. Environment is preserved.
   exec su -s /bin/sh app -c "exec /fetch-guide.sh"

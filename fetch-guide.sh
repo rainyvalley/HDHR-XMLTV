@@ -8,7 +8,9 @@
 #   DEVICE_URL  tuner base URL, overrides DEVICE_IP   (default http://$DEVICE_IP)
 #   PORT        HTTP port to serve www/ on (>1024)    (default 8088)
 #   SERVE       1 = start httpd, 0 = don't            (default 1)
+#               (true/false, yes/no, on/off are accepted too)
 #   RUN_ONCE    1 = fetch once (forced) and exit      (default 0)
+#               (true/false, yes/no, on/off are accepted too)
 #   API_BASE    SiliconDust API base URL, https only  (default https://api.hdhomerun.com)
 #               (plain http is accepted only for localhost/127.0.0.1, for tests)
 #   DATA_DIR    state directory                       (default /data)
@@ -34,7 +36,41 @@ if [ -z "${DEVICE_URL:-}" ]; then
   DEVICE_URL="http://$DEVICE_IP"
 fi
 
-log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
+# printf, not echo: a tuner-supplied DeviceID can contain backslash sequences
+# (the sanitizer below keeps printable ASCII), and dash's echo expands \n, \033
+# and \c, which would forge or truncate log lines.
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+
+# Boolean settings accept the spellings a YAML boolean or a person is likely to
+# use, not just "1"/"0"; the Dockerfile healthcheck normalizes SERVE the same
+# way. Anything else is a configuration error rather than a silent "off".
+flag() { # flag VALUE -> 1|0, non-zero exit for anything else
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on|y) echo 1 ;;
+    0|false|no|off|n) echo 0 ;;
+    *) return 1 ;;
+  esac
+}
+SERVE=$(flag "$SERVE") || { log "ERROR: SERVE must be 1 or 0 (also true/false, yes/no, on/off)"; exit 1; }
+RUN_ONCE=$(flag "$RUN_ONCE") || { log "ERROR: RUN_ONCE must be 1 or 0 (also true/false, yes/no, on/off)"; exit 1; }
+
+# Cleanup on stop. The long waits below (nap's sleep and the download) run the
+# child in the background and `wait` on it: ash/dash run a trapped handler only
+# after a *foreground* child exits, so a stop during those waits would otherwise
+# burn the whole stop_grace_period and skip this cleanup. $kid is the child to
+# stop, $tmp the download in progress and $ctmp the tag-count output (both
+# empty when there is none).
+kid=; tmp=; ctmp=; HTTPD_PID=
+stop() {
+  [ -n "$kid" ] && kill "$kid" 2>/dev/null
+  # The web server is a child too; if it is not stopped, a supervisor that
+  # TERMs only this script leaves it holding PORT, and the next start fails.
+  [ -n "$HTTPD_PID" ] && kill "$HTTPD_PID" 2>/dev/null
+  [ -n "$tmp" ] && rm -f "$tmp"
+  [ -n "$ctmp" ] && rm -f "$ctmp"
+  exit 143
+}
+trap stop HUP INT TERM
 
 # The size cap is applied below to the decoded file, so it must be a plain
 # positive number of bytes.
@@ -75,13 +111,34 @@ nap() {
   left=$1
   while [ "$left" -gt 0 ]; do
     n=60; [ "$left" -lt 60 ] && n=$left
-    sleep "$n"; left=$((left - n))
+    # Background + wait, so the TERM trap above runs at once (see its comment)
+    sleep "$n" &
+    kid=$!
+    wait "$kid" 2>/dev/null
+    kid=
+    left=$((left - n))
     check_httpd
   done
 }
 
 fetch() {
-  info=$(curl -fsS --max-time 15 --max-filesize 1048576 "$DEVICE_URL/discover.json") || { log "ERROR: can't reach tuner at $DEVICE_URL"; return 1; }
+  # The discover request also runs as a background child with its output in a
+  # file, so the stop trap is not deferred until curl exits (a foreground
+  # command substitution here would burn the whole stop_grace_period).
+  tmp=$(mktemp "$TMP_DIR/guide.XXXXXX") || { log "ERROR: can't create temp file in $TMP_DIR"; return 1; }
+  # The tuner is always on the LAN, so the proxy inherited from the host
+  # (Docker CLI injects http_proxy/HTTP_PROXY) must not be used: a proxy cannot
+  # reach 192.168.x.x, and the response carries the DeviceAuth token.
+  curl -fsS --noproxy '*' --max-time 15 --max-filesize 1048576 "$DEVICE_URL/discover.json" -o "$tmp" &
+  kid=$!
+  if ! wait "$kid"; then
+    kid=
+    rm -f "$tmp"; tmp=
+    log "ERROR: can't reach tuner at $DEVICE_URL"; return 1
+  fi
+  kid=
+  info=$(cat "$tmp")
+  rm -f "$tmp"; tmp=
   id=$(printf '%s' "$info" | jq -r '.DeviceID // empty')
   auth=$(printf '%s' "$info" | jq -r '.DeviceAuth // empty')
   [ -n "$auth" ] || { log "ERROR: no DeviceAuth in discover.json"; return 1; }
@@ -91,15 +148,27 @@ fetch() {
 
   tmp=$(mktemp "$TMP_DIR/guide.XXXXXX") || { log "ERROR: can't create temp file in $TMP_DIR"; return 1; }
   # A stop/restart during the download must not leave a partial file behind
-  # (it is 0600 and would otherwise sit in .tmp for up to a day). Exit
-  # explicitly: after a trap runs, dash resumes the interrupted loop.
-  trap 'rm -f "$tmp"; exit 143' HUP INT TERM
+  # (it is 0600 and would otherwise sit in .tmp for up to a day). $tmp names
+  # the download for the stop trap; the pipeline runs in the background so the
+  # trap is not deferred until curl finishes.
   # --data-urlencode via -G: DeviceAuth can contain characters that need encoding.
   # Fed on stdin (name@-) so the token never appears in curl's argv, which
   # any user on the host can read via ps / /proc/<pid>/cmdline.
-  printf '%s' "$auth" | curl -fsS --compressed --max-time 300 --max-filesize "$MAX_FILESIZE" -G "$API_BASE/api/xmltv" \
-       --data-urlencode "DeviceAuth@-" -o "$tmp" \
-    || { log "ERROR: XMLTV download failed"; rm -f "$tmp"; return 1; }
+  # --max-filesize only bounds the transferred (compressed) bytes, so the
+  # decoded body must also be capped as it is written: ulimit -f makes the
+  # kernel refuse writes past the cap (curl then fails) instead of letting a
+  # small gzip body expand to hundreds of GiB in the data volume first. The
+  # exact decoded-size check below stays as the correctness gate.
+  printf '%s' "$auth" | ( ulimit -f $((MAX_FILESIZE / 512 + 2)); exec curl -fsS --compressed --max-time 300 --max-filesize "$MAX_FILESIZE" -G "$API_BASE/api/xmltv" \
+       --data-urlencode "DeviceAuth@-" -o "$tmp" ) &
+  kid=$!
+  if ! wait "$kid"; then
+    kid=
+    log "ERROR: XMLTV download failed"
+    rm -f "$tmp"; tmp=
+    return 1
+  fi
+  kid=
   # --max-filesize bounds the transfer (compressed/Content-Length) bytes only;
   # --compressed decodes gzip, so enforce the documented cap on what was
   # actually written. Without this a small gzip body expands without limit.
@@ -109,17 +178,49 @@ fetch() {
     rm -f "$tmp"; return 1
   fi
 
-  # one pass over the file: sanity check so a bad response never replaces a
-  # good guide, plus the channel/programme counts for the log
-  # A complete file ends with </tv>; a download cut short does not.
+  # A complete file ends with </tv>; a download cut short does not. The closing
+  # tag must be last, ignoring trailing whitespace: a tail that merely contains
+  # </tv> followed by junk is not a complete guide, and treating it as one would
+  # publish a broken file over a working guide. Check this BEFORE the tag-count
+  # pass: a body with no '<' is one giant record to awk, which buffers it
+  # (several times its size in RAM), so an incomplete download must be rejected
+  # without ever reaching that pass.
   has_end=0
-  tail -c 200 "$tmp" | grep -q '</tv>' && has_end=1
+  tail -c 1024 "$tmp" | LC_ALL=C tr -d '[:space:]' | grep -q '</tv>$' && has_end=1
+  if [ "$has_end" -eq 0 ]; then
+    log "ERROR: response doesn't look like complete XMLTV, keeping old guide"
+    # untrusted bytes: printable ASCII only, short
+    head -c 300 "$tmp" | LC_ALL=C tr -c ' -~' '?'; echo
+    rm -f "$tmp"; tmp=
+    return 1
+  fi
   # Counts are tags, not lines, so a one-line (minified) file counts right.
   # tr puts each tag on its own line so awk streams instead of buffering one
-  # huge record; if this pass produces anything but three numbers the gate
-  # below fails closed rather than falling through to an "Illegal number".
-  counts=$(tr '<' '\n' < "$tmp" |
-    awk '/^tv[ >]/{t=1} /^channel[ >]/{c++} /^programme[ >]/{p++} END{print t+0, c+0, p+0}') || counts=""
+  # huge record. Even a body that does end in </tv> can hide a long run with
+  # no '<', so the pass runs in a subshell with its address space capped
+  # (ulimit -v, KiB): a pathological record then makes awk exit "out of
+  # memory" into the fail-closed path below instead of buffering it and
+  # OOM-killing the container. The pass is a background child with its output
+  # in a file, so the stop trap is not deferred until awk finishes (see the
+  # trap's comment). If it produces anything but three numbers the gate below
+  # fails closed rather than falling through to an "Illegal number".
+  ctmp=$(mktemp "$TMP_DIR/guide.counts.XXXXXX") || {
+    log "ERROR: can't create temp file in $TMP_DIR"; rm -f "$tmp"; tmp=; return 1
+  }
+  (
+    # shellcheck disable=SC3045 # not POSIX, but ash (image) and dash (tests) have it
+    ulimit -v 65536 2>/dev/null || :
+    tr '<' '\n' < "$tmp" |
+      awk '/^tv[ >]/{t=1} /^channel[ >]/{c++} /^programme[ >]/{p++} END{print t+0, c+0, p+0}'
+  ) > "$ctmp" &
+  kid=$!
+  if wait "$kid"; then
+    counts=$(cat "$ctmp") || counts=""
+  else
+    counts=""
+  fi
+  kid=
+  rm -f "$ctmp"; ctmp=
   # shellcheck disable=SC2086 # deliberate splitting into $1 $2 $3
   set -- $counts
   valid=0
@@ -128,14 +229,14 @@ fetch() {
   fi
   if [ "$valid" = 0 ]; then
     log "ERROR: could not inspect download, keeping old guide"
-    rm -f "$tmp"; return 1
+    rm -f "$tmp"; tmp=; return 1
   fi
   has_tv=$1; chans=$2; progs=$3
-  if [ "$has_tv" -eq 0 ] || [ "$progs" -eq 0 ] || [ "$has_end" -eq 0 ]; then
+  if [ "$has_tv" -eq 0 ] || [ "$progs" -eq 0 ]; then
     log "ERROR: response doesn't look like complete XMLTV, keeping old guide"
     # untrusted bytes: printable ASCII only, short
     head -c 300 "$tmp" | LC_ALL=C tr -c ' -~' '?'; echo
-    rm -f "$tmp"; return 1
+    rm -f "$tmp"; tmp=; return 1
   fi
   # mktemp makes 0600; the guide is public (served over HTTP) and must be readable by
   # other uids, e.g. a bind-mount inspected from the host
@@ -149,6 +250,8 @@ mkdir -p "$WWW_DIR" "$TMP_DIR" || { log "ERROR: can't create directories under $
 # the freshness check still sees it.
 if [ -f "$DATA_DIR/guide.xml" ] && [ ! -e "$OUT" ]; then
   mv "$DATA_DIR/guide.xml" "$OUT" && log "moved legacy guide.xml into $WWW_DIR"
+elif [ -f "$DATA_DIR/guide.xml" ]; then
+  log "WARNING: legacy guide.xml in $DATA_DIR not moved: $OUT already exists, keeping it"
 fi
 # Drop temp files orphaned by a crash (older than a day; never a live fetch)
 find "$TMP_DIR" -name 'guide.*' -mmin +1440 -exec rm -f {} + 2>/dev/null
