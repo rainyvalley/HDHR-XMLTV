@@ -259,9 +259,9 @@ sed -n '/^check_httpd()/,/^}/p' "$SCRIPT" > "$fn"
 D=$(mktemp -d)
 sleep 0.05 & dead=$!
 wait "$dead" 2>/dev/null
-# shellcheck disable=SC2317 # called indirectly by the extracted check_httpd
+# shellcheck disable=SC2317,SC2329 # called indirectly by the extracted check_httpd
 start_httpd() { : > "$D/restarted"; }
-# shellcheck disable=SC2317 # called indirectly by the extracted check_httpd
+# shellcheck disable=SC2317,SC2329 # called indirectly by the extracted check_httpd
 log() { printf '%s\n' "$*"; }
 # shellcheck disable=SC1090
 . "$fn"
